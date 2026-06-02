@@ -56,7 +56,6 @@ typedef struct {
     CrackleTask      **items;
     size_t             cap;
     size_t             len;
-    pthread_mutex_t    mtx;
 } CrackleQueue;
 
 void     crackle_queue_init(CrackleQueue *q);
@@ -78,8 +77,10 @@ typedef struct {
     pthread_t       *threads;
     size_t           concurrency;
     volatile bool    running;
+    size_t           inflight;        /* tasks currently being executed */
     pthread_mutex_t  mtx;
     pthread_cond_t   cond;
+    pthread_cond_t   drain_cond;      /* signalled when inflight drops to 0 and queue empty */
     CracklePhase     phase;
 
     /* result collection */

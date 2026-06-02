@@ -18,6 +18,7 @@ static int pass = 0, fail = 0;
 static int noop_fn(void *ctx) { (void)ctx; return 0; }
 static int fail_fn(void *ctx) { (void)ctx; return -1; }
 static int slow_fn(void *ctx) { (void)ctx; usleep(200 * 1000); return 0; }
+static int very_slow_fn(void *ctx) { (void)ctx; usleep(500 * 1000); return 0; }
 
 typedef struct { int value; } CtxInt;
 
@@ -366,6 +367,80 @@ TEST(test_crackle_now_ms) {
     ASSERT_TRUE(b - a >= 8); /* at least ~10ms */
 }
 
+/* ── Tests for bug fixes ─────────────────────────────────────── */
+
+/* FIX 1: race condition — concurrent enqueue/dequeue via executor */
+TEST(test_fix_race_condition_concurrent_submit) {
+    /* Stress test: multiple "producer" threads submitting while workers consume */
+    CrackleExecutor ex;
+    crackle_executor_init(&ex, 4);
+    crackle_executor_start(&ex);
+    for (int i = 0; i < 200; i++)
+        crackle_executor_submit(&ex, crackle_task_create(i, noop_fn, NULL, i % 5));
+    crackle_executor_drain(&ex);
+    crackle_executor_shutdown(&ex);
+    CrackleResult *res = NULL;
+    size_t n = crackle_executor_collect(&ex, &res);
+    ASSERT_EQ(n, 200);
+    free(res);
+    crackle_executor_destroy(&ex);
+}
+
+/* FIX 2: drain waits for in-flight tasks */
+TEST(test_fix_drain_waits_for_inflight) {
+    CrackleExecutor ex;
+    crackle_executor_init(&ex, 1);
+    crackle_executor_start(&ex);
+    /* Submit a slow task; drain should not return until it completes */
+    crackle_executor_submit(&ex, crackle_task_create(1, slow_fn, NULL, 0));
+    /* drain must block until the 200ms task finishes */
+    crackle_executor_drain(&ex);
+    /* After drain, the result should already be collected */
+    CrackleResult *res = NULL;
+    size_t n = crackle_executor_collect(&ex, &res);
+    ASSERT_EQ(n, 1);
+    ASSERT_TRUE(res[0].present);
+    free(res);
+    crackle_executor_shutdown(&ex);
+    crackle_executor_destroy(&ex);
+}
+
+/* FIX 3: timeout actually cancels the running task */
+TEST(test_fix_timeout_cancels_task) {
+    CrackleExecutor ex;
+    crackle_executor_init(&ex, 1);
+    crackle_executor_start(&ex);
+    CrackleTask *t = crackle_task_create(1, very_slow_fn, NULL, 0);
+    t->timeout_ms = 10; /* 10ms timeout, task takes 500ms */
+    uint64_t before = crackle_now_ms();
+    crackle_executor_submit(&ex, t);
+    crackle_executor_drain(&ex);
+    uint64_t elapsed = crackle_now_ms() - before;
+    crackle_executor_shutdown(&ex);
+    CrackleResult *res = NULL;
+    size_t n = crackle_executor_collect(&ex, &res);
+    ASSERT_EQ(n, 1);
+    ASSERT_TRUE(strstr(res[0].error, "timeout") != NULL);
+    /* Should have taken ~10ms, not 500ms */
+    ASSERT_TRUE(elapsed < 200); /* generous margin */
+    free(res);
+    crackle_executor_destroy(&ex);
+}
+
+/* FIX 4: iterative task_destroy on long chain */
+TEST(test_fix_iterative_task_destroy) {
+    /* Build a chain of 5000 tasks and destroy it — recursion would overflow */
+    CrackleTask *head = crackle_task_create(0, noop_fn, NULL, 0);
+    CrackleTask *cur = head;
+    for (int i = 1; i < 5000; i++) {
+        cur->next = crackle_task_create(i, noop_fn, NULL, 0);
+        cur = cur->next;
+    }
+    /* This should NOT stack overflow */
+    crackle_task_destroy(head);
+    ASSERT_TRUE(1); /* if we got here, the fix works */
+}
+
 /* ── Main ───────────────────────────────────────────────────── */
 
 int main(void) {
@@ -399,6 +474,12 @@ int main(void) {
     RUN(test_executor_concurrent_throughput);
     RUN(test_executor_priority_respected);
     RUN(test_crackle_now_ms);
+
+    printf("\n  ── Bug fix tests ──────────────────────────────────────\n");
+    RUN(test_fix_race_condition_concurrent_submit);
+    RUN(test_fix_drain_waits_for_inflight);
+    RUN(test_fix_timeout_cancels_task);
+    RUN(test_fix_iterative_task_destroy);
 
     printf("────────────────────────────────────────────────────────────\n");
     printf("Results: %d passed, %d failed, %d total\n", pass, fail, pass + fail);

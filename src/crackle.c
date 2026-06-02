@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <errno.h>
 
 /* ── Utility ────────────────────────────────────────────────── */
 
@@ -27,9 +28,11 @@ CrackleTask *crackle_task_create(uint64_t id, CrackleTaskFn fn, void *ctx, int p
 }
 
 void crackle_task_destroy(CrackleTask *t) {
-    if (!t) return;
-    if (t->next) crackle_task_destroy(t->next);
-    free(t);
+    while (t) {
+        CrackleTask *next = t->next;
+        free(t);
+        t = next;
+    }
 }
 
 CrackleTask *crackle_task_chain(CrackleTask *first, CrackleTask *second) {
@@ -41,15 +44,15 @@ CrackleTask *crackle_task_chain(CrackleTask *first, CrackleTask *second) {
 }
 
 /* ── Queue ──────────────────────────────────────────────────── */
+/* Queue operations are NOT thread-safe on their own.
+ * Callers must hold the executor mutex when accessing the queue. */
 
 void crackle_queue_init(CrackleQueue *q) {
     memset(q, 0, sizeof(*q));
-    pthread_mutex_init(&q->mtx, NULL);
 }
 
 void crackle_queue_destroy(CrackleQueue *q) {
     free(q->items);
-    pthread_mutex_destroy(&q->mtx);
 }
 
 static void queue_grow(CrackleQueue *q) {
@@ -59,7 +62,7 @@ static void queue_grow(CrackleQueue *q) {
 }
 
 void crackle_queue_enqueue(CrackleQueue *q, CrackleTask *t) {
-    pthread_mutex_lock(&q->mtx);
+    /* Caller must hold the executor mutex */
     if (q->len == q->cap) queue_grow(q);
     /* insert in sorted order by priority desc, then fifo */
     size_t i = q->len;
@@ -72,30 +75,45 @@ void crackle_queue_enqueue(CrackleQueue *q, CrackleTask *t) {
     memmove(&q->items[i + 1], &q->items[i], (q->len - i) * sizeof(*q->items));
     q->items[i] = t;
     q->len++;
-    pthread_mutex_unlock(&q->mtx);
 }
 
 CrackleTask *crackle_queue_dequeue(CrackleQueue *q) {
-    pthread_mutex_lock(&q->mtx);
-    if (q->len == 0) {
-        pthread_mutex_unlock(&q->mtx);
-        return NULL;
-    }
+    /* Caller must hold the executor mutex */
+    if (q->len == 0) return NULL;
     CrackleTask *t = q->items[0];
     memmove(&q->items[0], &q->items[1], (q->len - 1) * sizeof(*q->items));
     q->len--;
-    pthread_mutex_unlock(&q->mtx);
     return t;
 }
 
 size_t crackle_queue_len(CrackleQueue *q) {
-    pthread_mutex_lock(&q->mtx);
-    size_t n = q->len;
-    pthread_mutex_unlock(&q->mtx);
-    return n;
+    /* Caller must hold the executor mutex */
+    return q->len;
 }
 
 /* ── Executor internals ─────────────────────────────────────── */
+
+/* ── Executor internals ─────────────────────────────────────── */
+
+/* Context for running a task fn with timeout in a child thread */
+typedef struct {
+    CrackleTaskFn fn;
+    void         *fn_ctx;
+    int           rc;
+    bool          done;
+    pthread_mutex_t mtx;
+    pthread_cond_t  cond;
+} TaskRunCtx;
+
+static void *task_run_thread(void *arg) {
+    TaskRunCtx *c = arg;
+    c->rc = c->fn(c->fn_ctx);
+    pthread_mutex_lock(&c->mtx);
+    c->done = true;
+    pthread_cond_signal(&c->cond);
+    pthread_mutex_unlock(&c->mtx);
+    return NULL;
+}
 
 static void store_result(CrackleExecutor *ex, CrackleResult *r) {
     pthread_mutex_lock(&ex->results_mtx);
@@ -118,13 +136,9 @@ static void *worker(void *arg) {
             pthread_mutex_unlock(&ex->mtx);
             break;
         }
-        /* dequeue under ex->mtx; queue also has its own mtx but we own both here */
-        CrackleTask *t = NULL;
-        if (ex->queue.len > 0) {
-            t = ex->queue.items[0];
-            memmove(&ex->queue.items[0], &ex->queue.items[1],
-                    (ex->queue.len - 1) * sizeof(*ex->queue.items));
-            ex->queue.len--;
+        CrackleTask *t = crackle_queue_dequeue(&ex->queue);
+        if (t) {
+            ex->inflight++;
         }
         pthread_mutex_unlock(&ex->mtx);
         if (!t) continue;
@@ -135,34 +149,85 @@ static void *worker(void *arg) {
             t->result.present = true;
             snprintf(t->result.error, sizeof(t->result.error), "cancelled");
             store_result(ex, &t->result);
-            /* chain continues even on cancel */
             if (t->next) {
                 t->next->priority = t->priority;
                 crackle_executor_submit(ex, t->next);
                 t->next = NULL;
             }
             free(t);
+            pthread_mutex_lock(&ex->mtx);
+            ex->inflight--;
+            pthread_cond_broadcast(&ex->drain_cond);
+            pthread_mutex_unlock(&ex->mtx);
             continue;
         }
 
         t->state = CRACKLE_RUNNING;
-        uint64_t start = crackle_now_ms();
-        int rc = t->fn(t->fn_ctx);
-        uint64_t elapsed = crackle_now_ms() - start;
 
-        if (t->cancel) {
-            t->state = CRACKLE_CANCELLED;
-        } else if (t->timeout_ms > 0 && elapsed > t->timeout_ms) {
-            t->state = CRACKLE_FAILED;
-            snprintf(t->result.error, sizeof(t->result.error), "timeout");
-        } else if (rc != 0) {
-            t->state = CRACKLE_FAILED;
-            snprintf(t->result.error, sizeof(t->result.error), "fn returned %d", rc);
+        if (t->timeout_ms > 0) {
+            /* Run task in a child thread with real timeout */
+            TaskRunCtx rcx = {
+                .fn = t->fn,
+                .fn_ctx = t->fn_ctx,
+                .rc = 0,
+                .done = false,
+            };
+            pthread_mutex_init(&rcx.mtx, NULL);
+            pthread_cond_init(&rcx.cond, NULL);
+
+            pthread_t task_thr;
+            pthread_create(&task_thr, NULL, task_run_thread, &rcx);
+
+            struct timespec abstime;
+            clock_gettime(CLOCK_REALTIME, &abstime);
+            abstime.tv_nsec += (t->timeout_ms % 1000) * 1000000;
+            abstime.tv_sec  += t->timeout_ms / 1000 + abstime.tv_nsec / 1000000000;
+            abstime.tv_nsec %= 1000000000;
+
+            bool timed_out = false;
+            pthread_mutex_lock(&rcx.mtx);
+            while (!rcx.done) {
+                if (pthread_cond_timedwait(&rcx.cond, &rcx.mtx, &abstime) == ETIMEDOUT) {
+                    timed_out = true;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&rcx.mtx);
+
+            if (timed_out) {
+                pthread_cancel(task_thr);
+                pthread_join(task_thr, NULL);
+                t->state = CRACKLE_CANCELLED;
+                snprintf(t->result.error, sizeof(t->result.error), "timeout");
+            } else {
+                pthread_join(task_thr, NULL);
+                int rc = rcx.rc;
+                if (rc != 0) {
+                    t->state = CRACKLE_FAILED;
+                    snprintf(t->result.error, sizeof(t->result.error), "fn returned %d", rc);
+                } else {
+                    t->state = CRACKLE_COMPLETED;
+                    t->result.present = true;
+                    t->result.value = 0;
+                }
+            }
+            pthread_mutex_destroy(&rcx.mtx);
+            pthread_cond_destroy(&rcx.cond);
         } else {
-            t->state = CRACKLE_COMPLETED;
-            t->result.present = true;
-            t->result.value = (int64_t)elapsed;  /* store elapsed as default value */
+            /* No timeout: run directly */
+            int rc = t->fn(t->fn_ctx);
+            if (t->cancel) {
+                t->state = CRACKLE_CANCELLED;
+            } else if (rc != 0) {
+                t->state = CRACKLE_FAILED;
+                snprintf(t->result.error, sizeof(t->result.error), "fn returned %d", rc);
+            } else {
+                t->state = CRACKLE_COMPLETED;
+                t->result.present = true;
+                t->result.value = 0;
+            }
         }
+
         store_result(ex, &t->result);
 
         /* chain next task */
@@ -172,6 +237,11 @@ static void *worker(void *arg) {
             t->next = NULL;
         }
         free(t);
+
+        pthread_mutex_lock(&ex->mtx);
+        ex->inflight--;
+        pthread_cond_broadcast(&ex->drain_cond);
+        pthread_mutex_unlock(&ex->mtx);
     }
     return NULL;
 }
@@ -183,9 +253,11 @@ void crackle_executor_init(CrackleExecutor *ex, size_t concurrency) {
     ex->concurrency = concurrency < 1 ? 1 : concurrency;
     ex->running = false;
     ex->phase = CRACKLE_PHASE_WARMUP;
+    ex->inflight = 0;
     crackle_queue_init(&ex->queue);
     pthread_mutex_init(&ex->mtx, NULL);
     pthread_cond_init(&ex->cond, NULL);
+    pthread_cond_init(&ex->drain_cond, NULL);
     pthread_mutex_init(&ex->results_mtx, NULL);
 }
 
@@ -195,6 +267,7 @@ void crackle_executor_destroy(CrackleExecutor *ex) {
     free(ex->results);
     pthread_mutex_destroy(&ex->mtx);
     pthread_cond_destroy(&ex->cond);
+    pthread_cond_destroy(&ex->drain_cond);
     pthread_mutex_destroy(&ex->results_mtx);
 }
 
@@ -206,23 +279,21 @@ void crackle_executor_start(CrackleExecutor *ex) {
 }
 
 void crackle_executor_submit(CrackleExecutor *ex, CrackleTask *t) {
+    pthread_mutex_lock(&ex->mtx);
     crackle_queue_enqueue(&ex->queue, t);
+    pthread_mutex_unlock(&ex->mtx);
     pthread_cond_signal(&ex->cond);
 }
 
 void crackle_executor_cancel(CrackleExecutor *ex, uint64_t task_id) {
-    (void)ex;
-    (void)task_id;
-    /* We set cancel flag on queued tasks by scanning the queue.
-       In a real impl we'd have a lookup table; here we scan. */
-    pthread_mutex_lock(&ex->queue.mtx);
+    pthread_mutex_lock(&ex->mtx);
     for (size_t i = 0; i < ex->queue.len; i++) {
         if (ex->queue.items[i]->id == task_id) {
             ex->queue.items[i]->cancel = true;
             break;
         }
     }
-    pthread_mutex_unlock(&ex->queue.mtx);
+    pthread_mutex_unlock(&ex->mtx);
 }
 
 void crackle_executor_set_phase(CrackleExecutor *ex, CracklePhase phase) {
@@ -239,21 +310,10 @@ CracklePhase crackle_executor_phase(CrackleExecutor *ex) {
 }
 
 void crackle_executor_drain(CrackleExecutor *ex) {
-    for (;;) {
-        pthread_mutex_lock(&ex->mtx);
-        size_t n = ex->queue.len;
-        pthread_mutex_unlock(&ex->mtx);
-        if (n == 0) {
-            /* also check no threads are still running a task */
-            pthread_mutex_lock(&ex->results_mtx);
-            size_t r = ex->results_len;
-            pthread_mutex_unlock(&ex->results_mtx);
-            (void)r;
-            break;
-        }
-        struct timespec ts = {0, 10 * 1000000};
-        nanosleep(&ts, NULL);
-    }
+    pthread_mutex_lock(&ex->mtx);
+    while (ex->queue.len > 0 || ex->inflight > 0)
+        pthread_cond_wait(&ex->drain_cond, &ex->mtx);
+    pthread_mutex_unlock(&ex->mtx);
 }
 
 size_t crackle_executor_collect(CrackleExecutor *ex, CrackleResult **out) {
